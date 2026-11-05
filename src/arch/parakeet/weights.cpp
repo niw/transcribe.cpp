@@ -301,6 +301,60 @@ transcribe_status read_parakeet_hparams(const gguf_context * gguf, ParakeetHPara
             return st;
         }
 
+        std::string pred_type_str;
+        if (auto st = read_optional_string_kv(gguf, "stt.parakeet.predictor.type", kFamilyTag, "lstm", pred_type_str);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        if (pred_type_str == "lstm") {
+            hp.pred_type = ParakeetHParams::PredictorType::Lstm;
+        } else if (pred_type_str == "kda") {
+            hp.pred_type = ParakeetHParams::PredictorType::Kda;
+        } else {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                    "parakeet: unsupported predictor type \"%s\" "
+                    "(allowed: lstm, kda)",
+                    pred_type_str.c_str());
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        if (hp.pred_type == ParakeetHParams::PredictorType::Kda) {
+            if (auto st = read_required_u32_kv(gguf, "stt.parakeet.predictor.kda.num_heads", kFamilyTag,
+                                               hp.pred_kda_num_heads);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st =
+                    read_required_u32_kv(gguf, "stt.parakeet.predictor.kda.head_dim", kFamilyTag, hp.pred_kda_head_dim);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st = read_required_u32_kv(gguf, "stt.parakeet.predictor.kda.conv_size", kFamilyTag,
+                                               hp.pred_kda_conv_size);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st = read_optional_bool_kv(gguf, "stt.parakeet.predictor.kda.final_norm", kFamilyTag, false,
+                                                hp.pred_kda_final_norm);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st =
+                    read_required_f32_kv(gguf, "stt.parakeet.predictor.kda.norm_eps", kFamilyTag, hp.pred_kda_norm_eps);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st = read_required_f32_kv(gguf, "stt.parakeet.predictor.kda.gate_norm_eps", kFamilyTag,
+                                               hp.pred_kda_gate_norm_eps);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            if (auto st = read_required_f32_kv(gguf, "stt.parakeet.predictor.kda.qk_norm_eps", kFamilyTag,
+                                               hp.pred_kda_qk_norm_eps);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+        }
+
         // Joint (TDT and RNNT only).
         if (auto st = read_required_u32_kv(gguf, "stt.parakeet.joint.hidden", kFamilyTag, hp.joint_hidden);
             st != TRANSCRIBE_OK) {
@@ -692,6 +746,17 @@ transcribe_status read_parakeet_hparams(const gguf_context * gguf, ParakeetHPara
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet: predictor hparams must be positive");
             return TRANSCRIBE_ERR_GGUF;
         }
+        // The step keeps the last conv_size - 1 inputs of each short
+        // convolution, so a KDA predictor needs at least two taps.
+        if (hp.pred_type == ParakeetHParams::PredictorType::Kda &&
+            (hp.pred_kda_num_heads <= 0 || hp.pred_kda_head_dim <= 0 || hp.pred_kda_conv_size < 2 ||
+             !(hp.pred_kda_norm_eps > 0.0f) || !(hp.pred_kda_gate_norm_eps > 0.0f) ||
+             !(hp.pred_kda_qk_norm_eps > 0.0f))) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                    "parakeet: invalid KDA predictor hparams (num_heads=%d, head_dim=%d, conv_size=%d)",
+                    hp.pred_kda_num_heads, hp.pred_kda_head_dim, hp.pred_kda_conv_size);
+            return TRANSCRIBE_ERR_GGUF;
+        }
         if (hp.joint_hidden <= 0 || hp.joint_num_extra_outputs < 0) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet: joint hparams invalid");
             return TRANSCRIBE_ERR_GGUF;
@@ -1012,8 +1077,43 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
         // ----- predictor (TDT, RNNT) -----
         GET_LIN(weights.predictor.embed_w, "pred.embed.weight", pred_h, pred_v);
 
-        weights.predictor.lstm.assign(hp.pred_n_layers, ParakeetPredictor::LstmLayer{});
-        for (int i = 0; i < hp.pred_n_layers; ++i) {
+        if (hp.pred_type == ParakeetHParams::PredictorType::Kda) {
+            // ggml ne is the reverse of the PyTorch shapes in weights.h.
+            const int64_t width     = hp.pred_kda_width();
+            const int64_t head_dim  = hp.pred_kda_head_dim;
+            const int64_t n_kheads  = hp.pred_kda_num_heads;
+            const int64_t conv_taps = hp.pred_kda_conv_size;
+            weights.predictor.kda.assign(hp.pred_n_layers, ParakeetPredictor::KdaLayer{});
+            for (int i = 0; i < hp.pred_n_layers; ++i) {
+                auto & l = weights.predictor.kda[i];
+                GET_F32(l.norm_w, lname("pred.kda.%d.norm.weight", i), pred_h);
+                GET_F32(l.norm_b, lname("pred.kda.%d.norm.bias", i), pred_h);
+                GET_LIN(l.q_w, lname("pred.kda.%d.q_proj.weight", i), pred_h, width);
+                GET_LIN(l.k_w, lname("pred.kda.%d.k_proj.weight", i), pred_h, width);
+                GET_LIN(l.v_w, lname("pred.kda.%d.v_proj.weight", i), pred_h, width);
+                GET_F32(l.q_conv_w, lname("pred.kda.%d.q_conv1d.weight", i), conv_taps, width);
+                GET_F32(l.k_conv_w, lname("pred.kda.%d.k_conv1d.weight", i), conv_taps, width);
+                GET_F32(l.v_conv_w, lname("pred.kda.%d.v_conv1d.weight", i), conv_taps, width);
+                GET_LIN(l.f_a_w, lname("pred.kda.%d.f_proj.0.weight", i), pred_h, head_dim);
+                GET_LIN(l.f_b_w, lname("pred.kda.%d.f_proj.1.weight", i), head_dim, width);
+                GET_LIN(l.b_w, lname("pred.kda.%d.b_proj.weight", i), pred_h, n_kheads);
+                GET_F32(l.a_log, lname("pred.kda.%d.A_log", i), n_kheads);
+                GET_F32(l.dt_bias, lname("pred.kda.%d.dt_bias", i), width);
+                GET_LIN(l.g_a_w, lname("pred.kda.%d.g_proj.0.weight", i), pred_h, head_dim);
+                GET_LIN(l.g_b_w, lname("pred.kda.%d.g_proj.1.weight", i), head_dim, width);
+                GET_F32(l.g_b_b, lname("pred.kda.%d.g_proj.1.bias", i), width);
+                GET_F32(l.o_norm_w, lname("pred.kda.%d.o_norm.weight", i), head_dim);
+                GET_LIN(l.o_w, lname("pred.kda.%d.o_proj.weight", i), width, pred_h);
+            }
+            if (hp.pred_kda_final_norm) {
+                GET_F32(weights.predictor.norm_w, "pred.norm.weight", pred_h);
+                GET_F32(weights.predictor.norm_b, "pred.norm.bias", pred_h);
+            }
+        }
+
+        const int lstm_layers = hp.pred_type == ParakeetHParams::PredictorType::Lstm ? hp.pred_n_layers : 0;
+        weights.predictor.lstm.assign(lstm_layers, ParakeetPredictor::LstmLayer{});
+        for (int i = 0; i < lstm_layers; ++i) {
             auto &        l     = weights.predictor.lstm[i];
             // Wx/Wh both project from pred_hidden; 4*hidden output =
             // concatenated (i, f, g, o) gates.

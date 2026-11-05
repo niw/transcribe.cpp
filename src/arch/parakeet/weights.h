@@ -19,6 +19,8 @@
 //     out_channels = in_channels).
 //   - LSTM gates (Wx, Wh): single concatenated [4*hidden, input] in
 //     PyTorch (i, f, g, o) order; bias concatenated [4*hidden].
+//   - KDA short convolutions: depthwise kernel [channels, taps], the
+//     oldest input's tap first (ggml_ssm_conv's layout).
 //   - LayerNorm/RMSNorm: separate weight + bias, shape [d_model].
 //   - BatchNorm: weight + bias + running_mean + running_var; all four
 //     kept (folded into the conv at compute time, eval mode → affine).
@@ -146,6 +148,24 @@ struct ParakeetHParams {
     int32_t pred_n_layers = 0;
     int32_t pred_vocab    = 0;  // includes the +1 "start" / blank-row entry of the embed matrix
                                 // (raw token vocab size is pred_vocab - 1)
+
+    // Prediction network layers (stt.parakeet.predictor.type; absent means
+    // LSTM). Kda is Haas-ASR's KDATransducerDecoder: pre-norm residual
+    // blocks of Kimi Delta Attention, then an optional final layer norm.
+    enum class PredictorType { Lstm, Kda };
+    PredictorType pred_type = PredictorType::Lstm;
+
+    // KDA predictor (stt.parakeet.predictor.kda.*). Values are as wide as
+    // keys, so a head's recurrent state is [head_dim, head_dim].
+    int32_t pred_kda_num_heads     = 0;
+    int32_t pred_kda_head_dim      = 0;
+    int32_t pred_kda_conv_size     = 0;     // taps of the q/k/v short convolutions
+    bool    pred_kda_final_norm    = false;
+    float   pred_kda_norm_eps      = 0.0f;  // pre-norm and final layer norms
+    float   pred_kda_gate_norm_eps = 0.0f;  // per-head output RMS norm
+    float   pred_kda_qk_norm_eps   = 0.0f;  // q/k: x / sqrt(sum(x^2) + eps)
+
+    int32_t pred_kda_width() const { return pred_kda_num_heads * pred_kda_head_dim; }
 
     // Joint network. TDT and RNNT only; zero for CTC.
     int32_t     joint_hidden            = 0;
@@ -355,7 +375,34 @@ struct ParakeetPredictor {
         ggml_tensor * b  = nullptr;  // [4*pred_hidden]
     };
 
-    std::vector<LstmLayer> lstm;  // pred_n_layers entries
+    std::vector<LstmLayer> lstm;  // pred_n_layers entries (LSTM predictor)
+
+    // One Kimi Delta Attention block, x + kda(layer_norm(x)). Shapes use
+    // H = pred_hidden, W = num_heads * head_dim, D = head_dim, N = num_heads.
+    struct KdaLayer {
+        ggml_tensor * norm_w   = nullptr;  // [H]
+        ggml_tensor * norm_b   = nullptr;  // [H]
+        ggml_tensor * q_w      = nullptr;  // [W, H]
+        ggml_tensor * k_w      = nullptr;  // [W, H]
+        ggml_tensor * v_w      = nullptr;  // [W, H]
+        ggml_tensor * q_conv_w = nullptr;  // [W, conv_size]   depthwise, oldest tap first
+        ggml_tensor * k_conv_w = nullptr;  // [W, conv_size]
+        ggml_tensor * v_conv_w = nullptr;  // [W, conv_size]
+        ggml_tensor * f_a_w    = nullptr;  // [D, H]   forget-gate low-rank projection
+        ggml_tensor * f_b_w    = nullptr;  // [W, D]
+        ggml_tensor * b_w      = nullptr;  // [N, H]   beta projection
+        ggml_tensor * a_log    = nullptr;  // [N]
+        ggml_tensor * dt_bias  = nullptr;  // [W]
+        ggml_tensor * g_a_w    = nullptr;  // [D, H]   output-gate low-rank projection
+        ggml_tensor * g_b_w    = nullptr;  // [W, D]
+        ggml_tensor * g_b_b    = nullptr;  // [W]
+        ggml_tensor * o_norm_w = nullptr;  // [D]
+        ggml_tensor * o_w      = nullptr;  // [H, W]
+    };
+
+    std::vector<KdaLayer> kda;               // pred_n_layers entries (KDA predictor)
+    ggml_tensor *         norm_w = nullptr;  // [H]   KDA final norm, when final_norm
+    ggml_tensor *         norm_b = nullptr;  // [H]
 };
 
 struct ParakeetJoint {

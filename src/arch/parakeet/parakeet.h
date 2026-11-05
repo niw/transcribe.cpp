@@ -241,8 +241,8 @@ struct ParakeetStreamingCaches {
 // carries across stream_feed calls. Reset at each stream_begin to a fresh
 // start-of-sequence state.
 struct ParakeetStreamingDecoderState {
-    // LSTM (h, c) per layer; sized at stream_begin.
-    LstmState lstm_state;
+    // Predictor state (LSTM h, c per layer); sized at stream_begin.
+    PredictorState predictor_state;
 
     // Last emitted non-blank token id (predictor input); -1 = SOS.
     int32_t prev_token_id = -1;

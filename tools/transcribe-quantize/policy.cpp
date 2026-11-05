@@ -213,6 +213,14 @@ Bucket classify_tensor(const std::string & name, int64_t ne0) {
         contains(name, "enc.blocks.")) {
         return ne0 == 1 || ne0 < 0 ? Bucket::ConvPw : Bucket::Linear;
     }
+    // Parakeet KDA predictor (Haas): the block and final layer norms, the
+    // per-head gate decay A_log, the gate bias dt_bias and the 4-tap short
+    // convolution kernels. Tiny, and the loader requires F32.
+    if ((starts_with(name, "pred.kda.") || starts_with(name, "pred.norm.")) &&
+        (ends_with(name, ".norm.weight") || ends_with(name, ".A_log") || ends_with(name, ".dt_bias") ||
+         ends_with(name, "_conv1d.weight"))) {
+        return Bucket::Norm;
+    }
     // Parakeet VAD head: three Conv1d kernels on the subsampler
     // output (vad.{proj,ctx,out}.weight). Conv keeps them F32 in every
     // preset: the head is 0.2M params, and a quantized head could move

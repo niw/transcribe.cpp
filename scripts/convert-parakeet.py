@@ -36,6 +36,10 @@ Layout notes:
     single-bias expectation. Gate order (i, f, g, o) is PyTorch's
     native order; the decoder slices them accordingly.
 
+    Haas-ASR's KDA predictor (decoder.prediction.dec_rnn.layers.<i>.*)
+    is written under pred.kda.<i>.* with its NeMo part names, its
+    pre-norms as pred.kda.<i>.norm.* and its final norm as pred.norm.*.
+
 KV emitted (matches transcribe::read_capability_kv,
 read_languages_kv, transcribe::Tokenizer::load, and
 transcribe::parakeet::read_parakeet_hparams):
@@ -55,6 +59,10 @@ transcribe::parakeet::read_parakeet_hparams):
                         subsampling_factor,subsampling_channels,
                         pos_emb_max_len,use_bias}
   stt.parakeet.predictor.{hidden,n_layers,vocab}
+  stt.parakeet.predictor.type = "kda"                         (KDA predictor only;
+                                                                absent means LSTM)
+  stt.parakeet.predictor.kda.{num_heads,head_dim,conv_size,final_norm,
+                              norm_eps,gate_norm_eps,qk_norm_eps} (KDA predictor only)
   stt.parakeet.joint.{hidden,num_extra_outputs,activation}
   stt.parakeet.tdt.{durations,max_symbols}
   stt.frontend.{type,num_mels,sample_rate,n_fft,win_length,hop_length,
@@ -221,6 +229,28 @@ VARIANT_PROFILES: dict[str, dict] = {
         "license": "cc-by-4.0",
         "license_name": "Creative Commons Attribution 4.0",
         "license_link": "https://creativecommons.org/licenses/by/4.0/",
+    },
+    # Third Intelligence's Japanese TDT. Its prediction network is
+    # Haas-ASR's KDATransducerDecoder (Kimi Delta Attention blocks) in
+    # place of the LSTM. NeMo cannot build the class without Haas-ASR and
+    # flash-linear-attention, which need a CUDA GPU, so the converter reads
+    # the .nemo archive directly. The checkpoint is bfloat16.
+    "Haas-ja-v1.0": {
+        "variant": "tdt-0.6b-haas-ja-v1.0",
+        "display_name": "Haas ja v1.0",
+        "basename": "haas",
+        "version": "v1.0",
+        "size_label": "0.6B",
+        "head_kind": "tdt",
+        "expected_vocab_size": 3072,
+        "languages": ["ja"],
+        "lang_detect": False,
+        "author": "Third Intelligence",
+        "organization": "third-intelligence",
+        "nemo_direct_only": True,
+        "license": "apache-2.0",
+        "license_name": "Apache License 2.0",
+        "license_link": "https://www.apache.org/licenses/LICENSE-2.0",
     },
     # 1.1B English-only TDT. Predates the v2/v3 split; the upstream
     # repo carries no version suffix, so general.version is "v1".
@@ -574,7 +604,17 @@ def _find_cached_nemo(model_spec: str) -> Path | None:
     return None
 
 
-def load_nemo_model(model_spec: str, prefer_direct: bool = False):
+def _download_nemo(repo_id: str) -> Path:
+    """Fetch the single .nemo archive of an HF repo into the HF cache."""
+    from huggingface_hub import hf_hub_download, list_repo_files
+
+    archives = [f for f in list_repo_files(repo_id) if f.endswith(".nemo")]
+    if len(archives) != 1:
+        raise RuntimeError(f"{repo_id}: expected one .nemo archive, found {archives}")
+    return Path(hf_hub_download(repo_id, archives[0]))
+
+
+def load_nemo_model(model_spec: str, prefer_direct: bool = False, direct_only: bool = False):
     """Load a Parakeet model via NeMo, falling back to a direct
     .nemo-archive read when NeMo's installed module catalog rejects
     streaming-specific encoder kwargs (unified-en-0.6b) or NeMo's
@@ -587,8 +627,21 @@ def load_nemo_model(model_spec: str, prefer_direct: bool = False):
     extracts the full archive to a temp dir before reading, which
     transiently doubles disk usage; the direct path streams entries
     out of the archive at near-zero transient cost.
+
+    `direct_only=True` never instantiates a NeMo class, for checkpoints
+    whose modules NeMo cannot build here. A repo id is downloaded first
+    when no cached .nemo exists.
     """
     local = Path(model_spec).expanduser()
+
+    if direct_only:
+        if local.exists():
+            nemo_direct = local
+        else:
+            nemo_direct = _find_cached_nemo(model_spec) or _download_nemo(model_spec)
+        print(f"Loading Parakeet directly from .nemo: {nemo_direct}")
+        cfg, sd, sp_proto = _load_nemo_archive_directly(nemo_direct)
+        return _DirectNemoArchive(cfg, sd, sp_proto)
 
     if prefer_direct:
         nemo_direct = local if (local.exists() and local.suffix == ".nemo") else _find_cached_nemo(model_spec)
@@ -1260,11 +1313,98 @@ def read_hparams(config: dict) -> dict:
         "fe_hop_length":   hop_length,
         "fe_window":       str(pre["window"]),
         "fe_normalize":    canonicalize_normalize(pre["normalize"]),
-        "fe_dither":       float(pre["dither"]),
+        # Haas-ja-v1.0's cfg omits dither and takes NeMo's
+        # AudioToMelSpectrogramPreprocessor default.
+        "fe_dither":       float(pre.get("dither", 1e-5)),
         "fe_pre_emphasis": 0.97,
         "fe_f_min":        0.0,
         "fe_f_max":        float(sample_rate) / 2.0,
     }
+
+
+# Constants of Haas-ASR's KDA prediction network that the checkpoint does
+# not carry: KDAPredictionNetwork's nn.LayerNorm eps (haas_asr/prednet.py),
+# KimiDeltaAttention's default o_norm eps (flash-linear-attention 0.5.2),
+# and the literal under the square root of fused_recurrent_kda's q/k
+# normalization, b_q / sqrt(sum(b_q * b_q) + 1e-6).
+KDA_NORM_EPS = 1e-5
+KDA_GATE_NORM_EPS = 1e-5
+KDA_QK_NORM_EPS = 1e-6
+
+KDA_LAYER_PARTS = (
+    "q_proj.weight", "k_proj.weight", "v_proj.weight",
+    "q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight",
+    "f_proj.0.weight", "f_proj.1.weight", "b_proj.weight", "A_log", "dt_bias",
+    "g_proj.0.weight", "g_proj.1.weight", "g_proj.1.bias",
+    "o_norm.weight", "o_proj.weight",
+)
+
+
+def resolve_kda_hparams(hp: dict, sd, dec: dict, pred_cfg: dict) -> None:
+    """Fill the KDA predictor fields on `hp` and check that the checkpoint
+    is the configuration the C++ step computes: as many value heads as key
+    heads, values as wide as keys (kda_expand_v 1), short convolutions
+    without bias, low-rank gate projections of rank head_dim, and the
+    blank's embedding row zero (blank_as_pad)."""
+    target = str(dec.get("_target_", ""))
+    if not target.endswith("KDATransducerDecoder"):
+        raise ValueError(f"KDA predictor tensors under unexpected decoder {target!r}")
+    if dec.get("normalization_mode") is not None:
+        raise ValueError("KDA predictor with a normalization_mode is not supported")
+    if float(pred_cfg.get("kda_expand_v", 1.0)) != 1.0:
+        raise ValueError(f"kda_expand_v={pred_cfg.get('kda_expand_v')} is not supported")
+
+    n_heads = int(pred_cfg["kda_num_heads"])
+    head_dim = int(pred_cfg["kda_head_dim"])
+    conv_size = int(pred_cfg["kda_conv_size"])
+    hidden = hp["pred_hidden"]
+    width = n_heads * head_dim
+    expected_shapes = {
+        "q_proj.weight":   (width, hidden),
+        "k_proj.weight":   (width, hidden),
+        "v_proj.weight":   (width, hidden),
+        "q_conv1d.weight": (width, 1, conv_size),
+        "k_conv1d.weight": (width, 1, conv_size),
+        "v_conv1d.weight": (width, 1, conv_size),
+        "f_proj.0.weight": (head_dim, hidden),
+        "f_proj.1.weight": (width, head_dim),
+        "b_proj.weight":   (n_heads, hidden),
+        "A_log":           (n_heads,),
+        "dt_bias":         (width,),
+        "g_proj.0.weight": (head_dim, hidden),
+        "g_proj.1.weight": (width, head_dim),
+        "g_proj.1.bias":   (width,),
+        "o_norm.weight":   (head_dim,),
+        "o_proj.weight":   (hidden, width),
+    }
+    prefix = "decoder.prediction.dec_rnn."
+    expected_keys: set[str] = set()
+    for layer in range(hp["pred_n_layers"]):
+        for part, shape in expected_shapes.items():
+            key = f"{prefix}layers.{layer}.{part}"
+            expected_keys.add(key)
+            if key not in sd:
+                raise KeyError(f"state_dict missing tensor: {key!r}")
+            if tuple(sd[key].shape) != shape:
+                raise ValueError(f"{key}: shape {tuple(sd[key].shape)} != {shape}")
+        for part in ("weight", "bias"):
+            expected_keys.add(f"{prefix}norms.{layer}.{part}")
+
+    final_norm = bool(pred_cfg.get("kda_final_norm", False))
+    if final_norm:
+        expected_keys |= {f"{prefix}final_norm.weight", f"{prefix}final_norm.bias"}
+    present = {k for k in sd if k.startswith(prefix)}
+    if present != expected_keys:
+        raise ValueError(f"unexpected KDA predictor tensors: {sorted(present ^ expected_keys)}")
+
+    embed = sd["decoder.prediction.embed.weight"]
+    if float(embed[-1].abs().max()) != 0.0:
+        raise ValueError("KDA predictor expects the blank's embedding row to be zero")
+
+    hp["pred_kda_num_heads"] = n_heads
+    hp["pred_kda_head_dim"] = head_dim
+    hp["pred_kda_conv_size"] = conv_size
+    hp["pred_kda_final_norm"] = final_norm
 
 
 def resolve_runtime_hparams(hp: dict, model, config: dict, head_kind: str) -> None:
@@ -1342,16 +1482,26 @@ def resolve_runtime_hparams(hp: dict, model, config: dict, head_kind: str) -> No
             raise KeyError("state_dict missing decoder.prediction.embed.weight")
         hp["pred_hidden"] = int(embed.shape[1])
 
+    # Predictor kind: NeMo's LSTM, or Haas-ASR's KDA blocks
+    # (decoder.prediction.dec_rnn.layers.<i>.*).
+    is_kda = "decoder.prediction.dec_rnn.layers.0.q_proj.weight" in sd
+    hp["pred_type"] = "kda" if is_kda else "lstm"
+    layer_key = ("decoder.prediction.dec_rnn.layers.{}.q_proj.weight" if is_kda
+                 else "decoder.prediction.dec_rnn.lstm.weight_ih_l{}")
+
     pred_n_layers_cfg = pred_cfg.get("pred_rnn_layers")
     if pred_n_layers_cfg is not None:
         hp["pred_n_layers"] = int(pred_n_layers_cfg)
     else:
         n = 0
-        while f"decoder.prediction.dec_rnn.lstm.weight_ih_l{n}" in sd:
+        while layer_key.format(n) in sd:
             n += 1
         if n == 0:
-            raise KeyError("state_dict has no LSTM weight_ih_l<i> tensors")
+            raise KeyError("state_dict has no predictor layer tensors")
         hp["pred_n_layers"] = n
+
+    if is_kda:
+        resolve_kda_hparams(hp, sd, dec, pred_cfg)
 
     # Joint: prefer the live module's resolved attrs; fall back to cfg.
     joint_module = getattr(model, "joint", None)
@@ -1602,13 +1752,16 @@ def is_expected_unused(key: str, head_kind: str, drop_aux_ctc: bool,
 
 
 def tensor_to_fp32_numpy(t) -> np.ndarray:
-    """Torch Tensor -> contiguous fp32 numpy. Source is expected to be
-    fp32 already; any drop in precision should surface here rather than
-    silently collapse into the target dtype."""
+    """Torch Tensor -> contiguous fp32 numpy. bfloat16 and float16 sources
+    (Haas-ja-v1.0 is bfloat16) widen to fp32 exactly. Any other dtype
+    raises, so a lossy conversion surfaces here rather than silently
+    collapsing into the target dtype."""
     import torch
 
     if not isinstance(t, torch.Tensor):
         raise TypeError(f"expected torch.Tensor, got {type(t).__name__}")
+    if t.dtype in (torch.bfloat16, torch.float16):
+        t = t.to(torch.float32)
     if t.dtype != torch.float32:
         raise ValueError(f"expected fp32 tensor, got {t.dtype}")
     arr = t.detach().cpu().numpy()
@@ -1657,7 +1810,8 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None,
     elif profile.get("source_format") == "hf_safetensors":
         model = load_hf_safetensors_model(model_spec, revision or profile.get("hf_revision"))
     else:
-        model = load_nemo_model(model_spec, prefer_direct=prefer_direct)
+        model = load_nemo_model(model_spec, prefer_direct=prefer_direct,
+                                direct_only=bool(profile.get("nemo_direct_only", False)))
 
     config = OmegaConf.to_container(model.cfg, resolve=True)
     hp = read_hparams(config)
@@ -1940,6 +2094,16 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None,
         writer.add_uint32("stt.parakeet.predictor.hidden",   hp["pred_hidden"])
         writer.add_uint32("stt.parakeet.predictor.n_layers", hp["pred_n_layers"])
         writer.add_uint32("stt.parakeet.predictor.vocab",    hp["pred_vocab"])
+        # Absent means "lstm", which every earlier GGUF carries.
+        if hp["pred_type"] == "kda":
+            writer.add_string ("stt.parakeet.predictor.type",              "kda")
+            writer.add_uint32 ("stt.parakeet.predictor.kda.num_heads",     hp["pred_kda_num_heads"])
+            writer.add_uint32 ("stt.parakeet.predictor.kda.head_dim",      hp["pred_kda_head_dim"])
+            writer.add_uint32 ("stt.parakeet.predictor.kda.conv_size",     hp["pred_kda_conv_size"])
+            writer.add_bool   ("stt.parakeet.predictor.kda.final_norm",    hp["pred_kda_final_norm"])
+            writer.add_float32("stt.parakeet.predictor.kda.norm_eps",      KDA_NORM_EPS)
+            writer.add_float32("stt.parakeet.predictor.kda.gate_norm_eps", KDA_GATE_NORM_EPS)
+            writer.add_float32("stt.parakeet.predictor.kda.qk_norm_eps",   KDA_QK_NORM_EPS)
 
         writer.add_uint32("stt.parakeet.joint.hidden",            hp["joint_hidden"])
         writer.add_uint32("stt.parakeet.joint.num_extra_outputs", hp["joint_num_extra_outputs"])
@@ -2092,6 +2256,26 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None,
         bytes_out += int(arr.nbytes)
         n_added += 1
 
+    def add_kda_layer(layer: int) -> None:
+        """Emit one KDA block under pred.kda.<layer>.*, keeping the NeMo
+        part names. A short convolution's depthwise kernel [channels, 1,
+        taps] is written [channels, taps] (ggml ne [taps, channels], the
+        oldest input's tap first), as ggml_ssm_conv takes it."""
+        nonlocal n_added, bytes_out
+        src = f"decoder.prediction.dec_rnn.layers.{layer}."
+        dst = f"pred.kda.{layer}."
+        for part in KDA_LAYER_PARTS:
+            if part.endswith("_conv1d.weight"):
+                arr = np.ascontiguousarray(tensor_to_fp32_numpy(sd[src + part])[:, 0, :])
+                writer.add_tensor(dst + part, arr)
+                consumed.add(src + part)
+                bytes_out += int(arr.nbytes)
+                n_added += 1
+            else:
+                add(src + part, dst + part)
+        add(f"decoder.prediction.dec_rnn.norms.{layer}.weight", dst + "norm.weight")
+        add(f"decoder.prediction.dec_rnn.norms.{layer}.bias",   dst + "norm.bias")
+
     # pre_encode
     for nemo_name, gguf_name in PRE_ENCODE_TABLE:
         add(nemo_name, gguf_name)
@@ -2125,9 +2309,13 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None,
         for nemo_name, gguf_name in CTC_HEAD_TABLE:
             add(nemo_name, gguf_name)
     else:
-        # predictor: embed + n_lstm_layers * (Wx, Wh, bias).
+        # predictor: embed + n_lstm_layers * (Wx, Wh, bias), or
+        # n_kda_layers * KDA_LAYER_PARTS + pre-norms + final norm.
         add("decoder.prediction.embed.weight", "pred.embed.weight")
         for i in range(hp["pred_n_layers"]):
+            if hp["pred_type"] == "kda":
+                add_kda_layer(i)
+                continue
             add(
                 f"decoder.prediction.dec_rnn.lstm.weight_ih_l{i}",
                 f"pred.lstm.{i}.Wx",
@@ -2141,6 +2329,9 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None,
                 f"decoder.prediction.dec_rnn.lstm.bias_hh_l{i}",
                 f"pred.lstm.{i}.bias",
             )
+        if hp["pred_type"] == "kda" and hp["pred_kda_final_norm"]:
+            add("decoder.prediction.dec_rnn.final_norm.weight", "pred.norm.weight")
+            add("decoder.prediction.dec_rnn.final_norm.bias",   "pred.norm.bias")
 
         # joint
         for nemo_name, gguf_name in JOINT_TABLE:
@@ -2176,9 +2367,16 @@ def convert(model_spec: str, out_path: Path, repo_id: str | None = None,
     if head_kind == "ctc":
         head_tensors = len(CTC_HEAD_TABLE)
     else:
+        if hp["pred_type"] == "kda":
+            pred_layer_tensors = (
+                hp["pred_n_layers"] * (len(KDA_LAYER_PARTS) + 2)  # + norm.{weight,bias}
+                + (2 if hp["pred_kda_final_norm"] else 0)       # pred.norm.{weight,bias}
+            )
+        else:
+            pred_layer_tensors = hp["pred_n_layers"] * 3        # pred.lstm.{Wx,Wh,bias}
         head_tensors = (
             1                                       # pred.embed
-            + hp["pred_n_layers"] * 3               # pred.lstm.{Wx,Wh,bias}
+            + pred_layer_tensors
             + len(JOINT_TABLE)
         )
     prompt_tensors = len(PROMPT_MLP_TABLE) if has_prompt else 0

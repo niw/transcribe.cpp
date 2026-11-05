@@ -378,14 +378,10 @@ void zero_streaming_caches(ParakeetSession * pc) {
     pc->stream_caches.pcm_start_sample    = 0;
 }
 
-// Reset the streaming decoder state (LSTM h/c, prev token, frame offset)
-// to the model's predictor sizing.
+// Reset the streaming decoder state (predictor state, prev token, frame
+// offset) to the model's predictor sizing.
 void reset_streaming_decoder_state(ParakeetSession * pc, const ParakeetModel * pm) {
-    const auto & pred        = pm->host_decoder.predictor;
-    const int    n_layers    = static_cast<int>(pred.lstm.size());
-    const int    pred_hidden = pred.pred_hidden;
-
-    pc->stream_dec_state.lstm_state.reset(n_layers, pred_hidden);
+    pc->stream_dec_state.predictor_state.reset(pm->host_decoder.predictor);
     pc->stream_dec_state.prev_token_id = -1;
     pc->stream_dec_state.frame_offset  = 0;
     pc->stream_dec_state.initialized   = true;
@@ -2870,7 +2866,7 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
 
     // Run streaming RNN-T decoder on the new encoder frames.
     if (const transcribe_status st = decode_rnnt_greedy_streaming(
-            pm->host_decoder, pc->enc_host.data(), T_q_new, d_enc, pc->stream_dec_state.lstm_state,
+            pm->host_decoder, pc->enc_host.data(), T_q_new, d_enc, pc->stream_dec_state.predictor_state,
             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
             pc->raw_tokens);
         st != TRANSCRIBE_OK) {
@@ -3264,7 +3260,7 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
     // ----- Decode with carried RNN-T state -----
     const int64_t t_dec_start = ggml_time_us();
     if (const transcribe_status st = decode_rnnt_greedy_streaming(
-            pm->host_decoder, enc_chunk, T_to_decode, d_enc, pc->stream_dec_state.lstm_state,
+            pm->host_decoder, enc_chunk, T_to_decode, d_enc, pc->stream_dec_state.predictor_state,
             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
             pc->raw_tokens);
         st != TRANSCRIBE_OK) {
