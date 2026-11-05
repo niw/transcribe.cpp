@@ -1,10 +1,10 @@
 // arch/parakeet/decoder.h - Parakeet TDT decoder.
 //
-// Predictor (2-layer LSTM) + joint network forward + greedy decode
-// driver (TDT, RNN-T, CTC heads).
+// Predictor (2-layer LSTM, or Haas-ASR's Kimi Delta Attention blocks) +
+// joint network forward + greedy decode driver (TDT, RNN-T, CTC heads).
 //
 // Execution model: the decoder runs entirely as ggml graphs on ONE
-// shared, per-decode CPU threadpool — predictor LSTM (per-step graph),
+// shared, per-decode CPU threadpool — predictor (per-step graph),
 // per-utterance encoder projection (one GEMM), and joint network (one
 // graph). PredGraph owns the backend and threadpool; enc_proj and joint
 // borrow it, so the whole decode shares a single pool with no
@@ -13,7 +13,7 @@
 // CPU backend always exists (the decoder runs on host even with the
 // model on a GPU), so a graph build failure is a hard decode error.
 //
-// All weights are fp32: the LSTM and joint matmuls are n=1 GEMV per step
+// All weights are fp32: the predictor and joint matmuls are n=1 GEMV per step
 // where quantization buys no usable bandwidth and only adds drift. Any
 // joint quantization is a model/quant-level concern.
 //
@@ -73,22 +73,71 @@ struct HostLstmLayer {
     ggml_tensor * g_b  = nullptr;
 };
 
+// One Kimi Delta Attention block as resident fp32 ggml tensors, in the
+// ggml shapes of ParakeetPredictor::KdaLayer.
+struct HostKdaLayer {
+    ggml_tensor * norm_w   = nullptr;
+    ggml_tensor * norm_b   = nullptr;
+    ggml_tensor * q_w      = nullptr;
+    ggml_tensor * k_w      = nullptr;
+    ggml_tensor * v_w      = nullptr;
+    ggml_tensor * q_conv_w = nullptr;
+    ggml_tensor * k_conv_w = nullptr;
+    ggml_tensor * v_conv_w = nullptr;
+    ggml_tensor * f_a_w    = nullptr;
+    ggml_tensor * f_b_w    = nullptr;
+    ggml_tensor * b_w      = nullptr;
+    ggml_tensor * a_log    = nullptr;
+    ggml_tensor * dt_bias  = nullptr;
+    ggml_tensor * g_a_w    = nullptr;
+    ggml_tensor * g_b_w    = nullptr;
+    ggml_tensor * g_b_b    = nullptr;
+    ggml_tensor * o_norm_w = nullptr;
+    ggml_tensor * o_w      = nullptr;
+};
+
+enum class HostPredictorType { Lstm, Kda };
+
 struct HostPredictor {
+    HostPredictorType          type        = HostPredictorType::Lstm;
     int                        pred_hidden = 0;
     int                        pred_vocab  = 0;  // includes the +1 start row
     std::vector<float>         embed_w;          // [pred_vocab, pred_hidden]
-    std::vector<HostLstmLayer> lstm;             // pred_n_layers entries
+    std::vector<HostLstmLayer> lstm;             // pred_n_layers entries (LSTM)
 
-    // --- resident ggml LSTM weights (immutable, model-owned) ---
-    // fp32 mirror of the per-layer Wx/Wh/b, made resident once at load so
-    // the per-decode PredGraph reads them without re-uploading. fp32: the
-    // per-step LSTM matmuls are n=1 GEMV (tinyBLAS skips n<2), so fp32 is
-    // closest to the host reference at no speed cost. Owned here, freed by
-    // dtor. On build failure lstm_ready stays false (hard decode error).
-    ggml_context *        lstm_w_ctx     = nullptr;
-    ggml_backend_t        lstm_w_backend = nullptr;  // alloc-only; never compute'd
-    ggml_backend_buffer_t lstm_w_buf     = nullptr;
-    bool                  lstm_ready     = false;
+    // KDA blocks (HostPredictorType::Kda), resident once w_ready.
+    std::vector<HostKdaLayer> kda;                      // pred_n_layers entries
+    ggml_tensor *             kda_norm_w    = nullptr;  // final norm; null without one
+    ggml_tensor *             kda_norm_b    = nullptr;
+    int                       kda_num_heads = 0;
+    int                       kda_head_dim  = 0;
+    int                       kda_conv_size = 0;
+    float                     kda_norm_eps  = 0.0f;
+    float                     kda_gate_eps  = 0.0f;
+    float                     kda_qk_eps    = 0.0f;
+
+    int kda_width() const { return kda_num_heads * kda_head_dim; }
+
+    // Floats of one KDA layer's state: the recurrent state
+    // [head_dim, head_dim, num_heads], then the last conv_size - 1 inputs
+    // of the q, k and v convolutions, [conv_size - 1, width] each, the
+    // oldest first.
+    size_t kda_layer_state_size() const {
+        const size_t width = static_cast<size_t>(kda_width());
+        return width * static_cast<size_t>(kda_head_dim) + 3 * static_cast<size_t>(kda_conv_size - 1) * width;
+    }
+
+    // --- resident ggml predictor weights (immutable, model-owned) ---
+    // fp32 mirror of the LSTM's per-layer Wx/Wh/b or of every KDA tensor,
+    // made resident once at load so the per-decode PredGraph reads them
+    // without re-uploading. fp32: the per-step matmuls are n=1 GEMV
+    // (tinyBLAS skips n<2), so fp32 is closest to the host reference at no
+    // speed cost. Owned here, freed by dtor. On build failure w_ready
+    // stays false (hard decode error).
+    ggml_context *        w_ctx     = nullptr;
+    ggml_backend_t        w_backend = nullptr;  // alloc-only; never compute'd
+    ggml_backend_buffer_t w_buf     = nullptr;
+    bool                  w_ready   = false;
 
     HostPredictor() = default;
     ~HostPredictor();
@@ -180,16 +229,25 @@ struct HostDecoderWeights {
 // `out` in an indeterminate state.
 transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDecoderWeights & out);
 
-// One (h, c) pair per LSTM layer. The decoder owns one "current"
-// (committed) state and one "scratch" state (computed each iteration,
-// committed only when a non-blank token is emitted). Sized once in
-// reset() and reused across decode steps.
-struct LstmState {
-    // h[layer] and c[layer] are each `pred_hidden` floats.
+// The prediction network's recurrent state. The decoder owns one
+// "current" (committed) state and one "scratch" state (computed each
+// iteration, committed only when a non-blank token is emitted). Sized
+// once in reset() and reused across decode steps.
+struct PredictorState {
+    // LSTM: h[layer] and c[layer] are each `pred_hidden` floats.
     std::vector<std::vector<float>> h;
     std::vector<std::vector<float>> c;
 
-    void reset(int n_layers, int pred_hidden);
+    // KDA: every layer's state back to back (HostPredictor::kda_layer_state_size
+    // floats each), and the step's output, `pred_hidden` floats.
+    std::vector<float> kda;
+    std::vector<float> kda_output;
+
+    // Zeros sized for `predictor`, the state before the first label.
+    void reset(const HostPredictor & predictor);
+
+    // The predictor output of the step that produced this state.
+    const float * output() const { return kda_output.empty() ? h.back().data() : kda_output.data(); }
 };
 
 // One emitted (non-blank) TDT token. `step_at_emit` is the encoder
@@ -255,7 +313,7 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
                                                const float *              enc_out,
                                                int                        T_enc_new,
                                                int                        d_enc,
-                                               LstmState &                state_io,
+                                               PredictorState &           state_io,
                                                int &                      last_token_io,
                                                int                        frame_offset,
                                                int                        n_threads,

@@ -201,7 +201,7 @@ bool build_joint_weight(HostJoint & j, const ggml_tensor * src_out_w) {
 // per-call PredGraph. Built once at load. ne is [pred_hidden, 4*pred_hidden]
 // for Wx/Wh (row-major [4*H, H] host bytes as a mul_mat operand) and
 // [4*pred_hidden] for the bias. On failure frees partial state and returns
-// false (lstm_ready stays false → hard decode error).
+// false (w_ready stays false → hard decode error).
 bool build_pred_weights(HostPredictor & p) {
     const int H      = p.pred_hidden;
     const int four_H = 4 * H;
@@ -211,30 +211,30 @@ bool build_pred_weights(HostPredictor & p) {
     }
 
     auto fail = [&]() -> bool {
-        if (p.lstm_w_buf != nullptr) {
-            safe_buffer_free(p.lstm_w_buf);
-            p.lstm_w_buf = nullptr;
+        if (p.w_buf != nullptr) {
+            safe_buffer_free(p.w_buf);
+            p.w_buf = nullptr;
         }
-        if (p.lstm_w_ctx != nullptr) {
-            ggml_free(p.lstm_w_ctx);
-            p.lstm_w_ctx = nullptr;
+        if (p.w_ctx != nullptr) {
+            ggml_free(p.w_ctx);
+            p.w_ctx = nullptr;
         }
-        if (p.lstm_w_backend != nullptr) {
-            safe_backend_free(p.lstm_w_backend);
-            p.lstm_w_backend = nullptr;
+        if (p.w_backend != nullptr) {
+            safe_backend_free(p.w_backend);
+            p.w_backend = nullptr;
         }
         for (auto & lh : p.lstm) {
             lh.g_Wx = nullptr;
             lh.g_Wh = nullptr;
             lh.g_b  = nullptr;
         }
-        p.lstm_ready = false;
+        p.w_ready = false;
         return false;
     };
 
     // Alloc-only backend (never graph_compute'd), mirroring HostJoint::w_backend.
-    p.lstm_w_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (p.lstm_w_backend == nullptr) {
+    p.w_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (p.w_backend == nullptr) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: ggml CPU backend init failed (pred)");
         return fail();
     }
@@ -243,20 +243,20 @@ bool build_pred_weights(HostPredictor & p) {
     ip.mem_size   = ggml_tensor_overhead() * static_cast<size_t>(L * 3 + 1);
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
-    p.lstm_w_ctx  = ggml_init(ip);
-    if (p.lstm_w_ctx == nullptr) {
+    p.w_ctx       = ggml_init(ip);
+    if (p.w_ctx == nullptr) {
         return fail();
     }
 
     for (int l = 0; l < L; ++l) {
         auto & lh = p.lstm[l];
-        lh.g_Wx   = ggml_new_tensor_2d(p.lstm_w_ctx, GGML_TYPE_F32, H, four_H);
-        lh.g_Wh   = ggml_new_tensor_2d(p.lstm_w_ctx, GGML_TYPE_F32, H, four_H);
-        lh.g_b    = ggml_new_tensor_1d(p.lstm_w_ctx, GGML_TYPE_F32, four_H);
+        lh.g_Wx   = ggml_new_tensor_2d(p.w_ctx, GGML_TYPE_F32, H, four_H);
+        lh.g_Wh   = ggml_new_tensor_2d(p.w_ctx, GGML_TYPE_F32, H, four_H);
+        lh.g_b    = ggml_new_tensor_1d(p.w_ctx, GGML_TYPE_F32, four_H);
     }
 
-    p.lstm_w_buf = ggml_backend_alloc_ctx_tensors(p.lstm_w_ctx, p.lstm_w_backend);
-    if (p.lstm_w_buf == nullptr) {
+    p.w_buf = ggml_backend_alloc_ctx_tensors(p.w_ctx, p.w_backend);
+    if (p.w_buf == nullptr) {
         return fail();
     }
 
@@ -271,7 +271,107 @@ bool build_pred_weights(HostPredictor & p) {
         std::vector<float>().swap(lh.b);
     }
 
-    p.lstm_ready = true;
+    p.w_ready = true;
+    return true;
+}
+
+// Make the KDA predictor's tensors resident as fp32 ggml tensors with the
+// model tensors' shapes, dequantizing any quantized source. Built once at
+// load. On failure frees partial state and returns false (w_ready stays
+// false → hard decode error).
+bool build_kda_pred_weights(HostPredictor & p, const ParakeetPredictor & src) {
+    const size_t n_layers = src.kda.size();
+    if (n_layers == 0 || p.pred_hidden == 0) {
+        return false;
+    }
+
+    auto fail = [&]() -> bool {
+        if (p.w_buf != nullptr) {
+            safe_buffer_free(p.w_buf);
+            p.w_buf = nullptr;
+        }
+        if (p.w_ctx != nullptr) {
+            ggml_free(p.w_ctx);
+            p.w_ctx = nullptr;
+        }
+        if (p.w_backend != nullptr) {
+            safe_backend_free(p.w_backend);
+            p.w_backend = nullptr;
+        }
+        p.kda.clear();
+        p.kda_norm_w = nullptr;
+        p.kda_norm_b = nullptr;
+        p.w_ready    = false;
+        return false;
+    };
+
+    // (resident slot, model tensor) for every tensor the step reads.
+    std::vector<std::pair<ggml_tensor **, const ggml_tensor *>> pairs;
+    p.kda.assign(n_layers, HostKdaLayer{});
+    for (size_t l = 0; l < n_layers; ++l) {
+        const auto & s = src.kda[l];
+        auto &       d = p.kda[l];
+        pairs.insert(pairs.end(), {
+                                      { &d.norm_w,   s.norm_w   },
+                                      { &d.norm_b,   s.norm_b   },
+                                      { &d.q_w,      s.q_w      },
+                                      { &d.k_w,      s.k_w      },
+                                      { &d.v_w,      s.v_w      },
+                                      { &d.q_conv_w, s.q_conv_w },
+                                      { &d.k_conv_w, s.k_conv_w },
+                                      { &d.v_conv_w, s.v_conv_w },
+                                      { &d.f_a_w,    s.f_a_w    },
+                                      { &d.f_b_w,    s.f_b_w    },
+                                      { &d.b_w,      s.b_w      },
+                                      { &d.a_log,    s.a_log    },
+                                      { &d.dt_bias,  s.dt_bias  },
+                                      { &d.g_a_w,    s.g_a_w    },
+                                      { &d.g_b_w,    s.g_b_w    },
+                                      { &d.g_b_b,    s.g_b_b    },
+                                      { &d.o_norm_w, s.o_norm_w },
+                                      { &d.o_w,      s.o_w      },
+        });
+    }
+    if (src.norm_w != nullptr) {
+        pairs.push_back({ &p.kda_norm_w, src.norm_w });
+        pairs.push_back({ &p.kda_norm_b, src.norm_b });
+    }
+
+    p.w_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (p.w_backend == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: ggml CPU backend init failed (pred)");
+        return fail();
+    }
+
+    ggml_init_params ip{};
+    ip.mem_size   = ggml_tensor_overhead() * (pairs.size() + 1);
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    p.w_ctx       = ggml_init(ip);
+    if (p.w_ctx == nullptr) {
+        return fail();
+    }
+    for (auto & [slot, source] : pairs) {
+        if (source == nullptr) {
+            return fail();
+        }
+        *slot = ggml_new_tensor(p.w_ctx, GGML_TYPE_F32, ggml_n_dims(source), source->ne);
+    }
+
+    p.w_buf = ggml_backend_alloc_ctx_tensors(p.w_ctx, p.w_backend);
+    if (p.w_buf == nullptr) {
+        return fail();
+    }
+
+    std::vector<float> values;
+    for (auto & [slot, source] : pairs) {
+        if (!read_tensor_to_f32(source, values)) {
+            return fail();
+        }
+        ggml_backend_tensor_set(*slot, values.data(), 0, values.size() * sizeof(float));
+    }
+
+    p.w_ready = true;
     return true;
 }
 
@@ -419,19 +519,25 @@ static void free_cpu_threadpool(ggml_backend_t backend, ggml_threadpool_t tp) {
 // are the new (h, c) per layer. Reentrant: every concurrent decode owns
 // its own PredGraph (backend + threadpool + I/O tensors).
 struct PredGraph {
-    ggml_context *             ctx     = nullptr;
-    ggml_backend_t             backend = nullptr;
-    ggml_backend_buffer_t      buf     = nullptr;
-    ggml_cgraph *              graph   = nullptr;
-    ggml_threadpool_t          tp      = nullptr;
-    ggml_tensor *              x       = nullptr;  // [H] input embedding
-    std::vector<ggml_tensor *> ph;                 // [H] prev hidden per layer (input)
-    std::vector<ggml_tensor *> pc;                 // [H] prev cell   per layer (input)
-    std::vector<ggml_tensor *> nh;                 // [H] new  hidden per layer (output)
-    std::vector<ggml_tensor *> nc;                 // [H] new  cell   per layer (output)
-    int                        H     = 0;
-    int                        L     = 0;
-    bool                       ready = false;
+    ggml_context *                                ctx     = nullptr;
+    ggml_backend_t                                backend = nullptr;
+    ggml_backend_buffer_t                         buf     = nullptr;
+    ggml_cgraph *                                 graph   = nullptr;
+    ggml_threadpool_t                             tp      = nullptr;
+    ggml_tensor *                                 x       = nullptr;  // [H] input embedding
+    std::vector<ggml_tensor *>                    ph;                 // [H] prev hidden per layer (input)
+    std::vector<ggml_tensor *>                    pc;                 // [H] prev cell   per layer (input)
+    std::vector<ggml_tensor *>                    nh;                 // [H] new  hidden per layer (output)
+    std::vector<ggml_tensor *>                    nc;                 // [H] new  cell   per layer (output)
+    // KDA: every layer's previous state in PredictorState::kda's layout
+    // (input), each part of the next state with its float offset in that
+    // layout (outputs), and the predictor output [H] (output).
+    ggml_tensor *                                 kda_state_in = nullptr;
+    std::vector<std::pair<ggml_tensor *, size_t>> kda_state_out;
+    ggml_tensor *                                 kda_out = nullptr;
+    int                                           H       = 0;
+    int                                           L       = 0;
+    bool                                          ready   = false;
 
     PredGraph() = default;
 
@@ -452,15 +558,120 @@ struct PredGraph {
     PredGraph & operator=(const PredGraph &) = delete;
 };
 
-// Build the per-call LSTM graph around the resident p.lstm[*].g_Wx/g_Wh/g_b.
+ggml_tensor * kda_layer_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * weight, ggml_tensor * bias, float eps) {
+    return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, eps), weight), bias);
+}
+
+// fused_recurrent_kda's q/k normalization of each head [ne0 = head_dim]:
+// x / sqrt(sum(x^2) + eps), which ggml_l2_norm would instead bound below
+// by eps. Equal to rms_norm(x, eps / n) / sqrt(n).
+ggml_tensor * kda_qk_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
+    const float n = static_cast<float>(x->ne[0]);
+    return ggml_scale(ctx, ggml_rms_norm(ctx, x, eps / n), 1.0f / std::sqrt(n));
+}
+
+// Build one KDA predictor step into g.ctx, as Haas-ASR's
+// KDAPredictionNetwork decodes one label with flash-linear-attention's
+// KimiDeltaAttention and fused_recurrent_kda:
+//
+//   x = x + kda(layer_norm(x))  per layer, then layer_norm(x) when final_norm
+//
+// A layer projects its input to q, k and v, each through a causal
+// depthwise convolution over the last conv_size inputs and a SiLU. q and
+// k are normalized per head (kda_qk_norm). The forget gate is
+// -exp(A_log) * softplus(f_b f_a x + dt_bias) per head and key channel in
+// log space, and beta is sigmoid(b x) per head. ggml_gated_delta_net
+// decays each head's state by exp(gate) along the keys, adds
+// beta (v - S k) outer k, and gives S q / sqrt(head_dim). The heads'
+// output is RMS-normalized, scaled by o_norm and by
+// sigmoid(g_b g_a x + g_b.bias), and projected back to pred_hidden.
+void build_kda_step(PredGraph & g, const HostPredictor & p) {
+    ggml_context * ctx       = g.ctx;
+    const int64_t  head_dim  = p.kda_head_dim;
+    const int64_t  n_heads   = p.kda_num_heads;
+    const int64_t  width     = p.kda_width();
+    const int64_t  conv_size = p.kda_conv_size;
+    const int64_t  past      = conv_size - 1;
+    const size_t   f         = sizeof(float);
+
+    g.kda_state_in =
+        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(p.kda_layer_state_size() * p.kda.size()));
+    ggml_set_input(g.kda_state_in);
+    g.kda_state_out.clear();
+
+    auto keep = [&](ggml_tensor * t, size_t offset_floats) {
+        ggml_tensor * out = ggml_cont(ctx, t);
+        ggml_set_output(out);
+        g.kda_state_out.emplace_back(out, offset_floats);
+    };
+
+    ggml_tensor * x = g.x;
+    for (size_t l = 0; l < p.kda.size(); ++l) {
+        const HostKdaLayer & w        = p.kda[l];
+        const size_t         base     = l * p.kda_layer_state_size();
+        const size_t         rec_size = static_cast<size_t>(width * head_dim);
+        ggml_tensor *        normed   = kda_layer_norm(ctx, x, w.norm_w, w.norm_b, p.kda_norm_eps);
+
+        // Each convolution reads its projection after the previous
+        // conv_size - 1 inputs; the newest conv_size - 1 are the next state.
+        ggml_tensor * const proj_w[3] = { w.q_w, w.k_w, w.v_w };
+        ggml_tensor * const conv_w[3] = { w.q_conv_w, w.k_conv_w, w.v_conv_w };
+        ggml_tensor *       conv_out[3];
+        for (int i = 0; i < 3; ++i) {
+            const size_t  window_offset = base + rec_size + static_cast<size_t>(i * past * width);
+            ggml_tensor * before        = ggml_view_2d(ctx, g.kda_state_in, past, width, past * f, window_offset * f);
+            ggml_tensor * projected     = ggml_mul_mat(ctx, proj_w[i], normed);
+            ggml_tensor * window        = ggml_concat(ctx, before, ggml_reshape_2d(ctx, projected, 1, width), 0);
+            conv_out[i] =
+                ggml_silu(ctx, ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, window, conv_size, width, 1), conv_w[i]));
+            keep(ggml_view_2d(ctx, window, past, width, window->nb[1], f), window_offset);
+        }
+        ggml_tensor * q = kda_qk_norm(ctx, ggml_reshape_2d(ctx, conv_out[0], head_dim, n_heads), p.kda_qk_eps);
+        ggml_tensor * k = kda_qk_norm(ctx, ggml_reshape_2d(ctx, conv_out[1], head_dim, n_heads), p.kda_qk_eps);
+        ggml_tensor * v = ggml_reshape_2d(ctx, conv_out[2], head_dim, n_heads);
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w.f_b_w, ggml_mul_mat(ctx, w.f_a_w, normed));
+        gate               = ggml_softplus(ctx, ggml_add(ctx, ggml_reshape_2d(ctx, gate, head_dim, n_heads),
+                                                         ggml_reshape_2d(ctx, w.dt_bias, head_dim, n_heads)));
+        gate = ggml_mul(ctx, gate, ggml_neg(ctx, ggml_exp(ctx, ggml_reshape_2d(ctx, w.a_log, 1, n_heads))));
+        ggml_tensor * beta = ggml_sigmoid(ctx, ggml_reshape_2d(ctx, ggml_mul_mat(ctx, w.b_w, normed), 1, n_heads));
+
+        ggml_tensor * recurrent = ggml_view_4d(ctx, g.kda_state_in, head_dim, head_dim, n_heads, 1, head_dim * f,
+                                               head_dim * head_dim * f, width * head_dim * f, base * f);
+        // The result holds the heads' output [head_dim, num_heads], then
+        // the next recurrent state in the layout of `recurrent`.
+        ggml_tensor * attended  = ggml_gated_delta_net(
+            ctx, ggml_reshape_4d(ctx, q, head_dim, n_heads, 1, 1), ggml_reshape_4d(ctx, k, head_dim, n_heads, 1, 1),
+            ggml_reshape_4d(ctx, v, head_dim, n_heads, 1, 1), ggml_reshape_4d(ctx, gate, head_dim, n_heads, 1, 1),
+            ggml_reshape_4d(ctx, beta, 1, n_heads, 1, 1), recurrent, 1);
+        keep(ggml_view_1d(ctx, attended, width * head_dim, width * f), base);
+
+        ggml_tensor * o =
+            ggml_rms_norm(ctx, ggml_view_2d(ctx, attended, head_dim, n_heads, head_dim * f, 0), p.kda_gate_eps);
+        ggml_tensor * output_gate =
+            ggml_add(ctx, ggml_mul_mat(ctx, w.g_b_w, ggml_mul_mat(ctx, w.g_a_w, normed)), w.g_b_b);
+        o = ggml_mul(ctx, ggml_mul(ctx, o, w.o_norm_w),
+                     ggml_sigmoid(ctx, ggml_reshape_2d(ctx, output_gate, head_dim, n_heads)));
+        x = ggml_add(ctx, x, ggml_mul_mat(ctx, w.o_w, ggml_reshape_1d(ctx, o, width)));
+    }
+    if (p.kda_norm_w != nullptr) {
+        x = kda_layer_norm(ctx, x, p.kda_norm_w, p.kda_norm_b, p.kda_norm_eps);
+    }
+    g.kda_out = x;
+    ggml_set_output(g.kda_out);
+}
+
+// Build the per-call predictor graph around the resident weights: the
+// LSTM's p.lstm[*].g_Wx/g_Wh/g_b or the KDA blocks' p.kda[*].
 // Returns false if the resident weights are absent or any ggml step fails
 // (→ hard decode error). n_threads is the resolved (>0) thread count.
 bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
-    if (!p.lstm_ready) {
+    if (!p.w_ready) {
         return false;
     }
-    const int H = p.pred_hidden;
-    const int L = static_cast<int>(p.lstm.size());
+    const bool is_kda = p.type == HostPredictorType::Kda;
+    const int  H      = p.pred_hidden;
+    const int  L      = static_cast<int>(is_kda ? p.kda.size() : p.lstm.size());
     if (H == 0 || L == 0) {
         return false;
     }
@@ -487,6 +698,9 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
         g.pc.clear();
         g.nh.clear();
         g.nc.clear();
+        g.kda_state_in = nullptr;
+        g.kda_state_out.clear();
+        g.kda_out = nullptr;
         return false;
     };
 
@@ -524,8 +738,10 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
     }
 
     ggml_init_params ip{};
-    // ~17 op nodes/layer + (1 + 2L) input tensors; generous headroom.
-    ip.mem_size   = ggml_tensor_overhead() * static_cast<size_t>(32 * L + 16) + ggml_graph_overhead();
+    // LSTM: ~17 op nodes/layer + (1 + 2L) input tensors. KDA: ~70 nodes
+    // and views per layer. Generous headroom for both.
+    const size_t     nodes_per_layer = is_kda ? 128 : 32;
+    ip.mem_size   = ggml_tensor_overhead() * (nodes_per_layer * static_cast<size_t>(L) + 16) + ggml_graph_overhead();
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     g.ctx         = ggml_init(ip);
@@ -535,6 +751,22 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
 
     g.x = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, H);
     ggml_set_input(g.x);
+
+    if (is_kda) {
+        build_kda_step(g, p);
+        g.buf = ggml_backend_alloc_ctx_tensors(g.ctx, g.backend);
+        if (g.buf == nullptr) {
+            return fail();
+        }
+        g.graph = ggml_new_graph(g.ctx);
+        for (const auto & [tensor, offset] : g.kda_state_out) {
+            ggml_build_forward_expand(g.graph, tensor);
+        }
+        ggml_build_forward_expand(g.graph, g.kda_out);
+        g.ready = true;
+        return true;
+    }
+
     g.ph.assign(static_cast<size_t>(L), nullptr);
     g.pc.assign(static_cast<size_t>(L), nullptr);
     g.nh.assign(static_cast<size_t>(L), nullptr);
@@ -598,14 +830,14 @@ HostJoint::~HostJoint() {
 }
 
 HostPredictor::~HostPredictor() {
-    if (lstm_w_buf != nullptr) {
-        safe_buffer_free(lstm_w_buf);
+    if (w_buf != nullptr) {
+        safe_buffer_free(w_buf);
     }
-    if (lstm_w_ctx != nullptr) {
-        ggml_free(lstm_w_ctx);
+    if (w_ctx != nullptr) {
+        ggml_free(w_ctx);
     }
-    if (lstm_w_backend != nullptr) {
-        safe_backend_free(lstm_w_backend);
+    if (w_backend != nullptr) {
+        safe_backend_free(w_backend);
     }
 }
 
@@ -691,8 +923,24 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
         }
     }
 
-    out.predictor.lstm.assign(hp.pred_n_layers, HostLstmLayer{});
-    for (int i = 0; i < hp.pred_n_layers; ++i) {
+    if (hp.pred_type == ParakeetHParams::PredictorType::Kda) {
+        auto & p        = out.predictor;
+        p.type          = HostPredictorType::Kda;
+        p.kda_num_heads = hp.pred_kda_num_heads;
+        p.kda_head_dim  = hp.pred_kda_head_dim;
+        p.kda_conv_size = hp.pred_kda_conv_size;
+        p.kda_norm_eps  = hp.pred_kda_norm_eps;
+        p.kda_gate_eps  = hp.pred_kda_gate_norm_eps;
+        p.kda_qk_eps    = hp.pred_kda_qk_norm_eps;
+        if (!build_kda_pred_weights(p, w.predictor)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: KDA predictor ggml weight build failed");
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+    }
+
+    const int lstm_layers = hp.pred_type == ParakeetHParams::PredictorType::Lstm ? hp.pred_n_layers : 0;
+    out.predictor.lstm.assign(lstm_layers, HostLstmLayer{});
+    for (int i = 0; i < lstm_layers; ++i) {
         const auto & lw = w.predictor.lstm[i];
         auto &       lh = out.predictor.lstm[i];
         if (!read_tensor_to_f32(lw.Wx, lh.Wx)) {
@@ -717,9 +965,9 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
         }
     }
 
-    // Make the predictor LSTM weights resident. Fatal: a failure means
-    // the model cannot decode — fail fast at load.
-    if (!build_pred_weights(out.predictor)) {
+    // Make the predictor LSTM weights resident (the KDA blocks already are).
+    // Fatal: a failure means the model cannot decode — fail fast at load.
+    if (lstm_layers > 0 && !build_pred_weights(out.predictor)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: predictor ggml weight build failed");
         return TRANSCRIBE_ERR_BACKEND;
     }
@@ -781,13 +1029,24 @@ transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDe
 // LSTM state
 // ---------------------------------------------------------------------------
 
-void LstmState::reset(int n_layers, int pred_hidden) {
-    h.resize(static_cast<size_t>(n_layers));
-    c.resize(static_cast<size_t>(n_layers));
-    for (int layer = 0; layer < n_layers; ++layer) {
-        h[static_cast<size_t>(layer)].assign(static_cast<size_t>(pred_hidden), 0.0f);
-        c[static_cast<size_t>(layer)].assign(static_cast<size_t>(pred_hidden), 0.0f);
+void PredictorState::reset(const HostPredictor & predictor) {
+    const size_t hidden = static_cast<size_t>(predictor.pred_hidden);
+    if (predictor.type == HostPredictorType::Kda) {
+        h.clear();
+        c.clear();
+        kda.assign(predictor.kda_layer_state_size() * predictor.kda.size(), 0.0f);
+        kda_output.assign(hidden, 0.0f);
+        return;
     }
+    const size_t n_layers = predictor.lstm.size();
+    h.resize(n_layers);
+    c.resize(n_layers);
+    for (size_t layer = 0; layer < n_layers; ++layer) {
+        h[layer].assign(hidden, 0.0f);
+        c[layer].assign(hidden, 0.0f);
+    }
+    kda.clear();
+    kda_output.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -797,17 +1056,17 @@ void LstmState::reset(int n_layers, int pred_hidden) {
 namespace {
 
 // One predictor step on the ggml graph: reads prev_state, writes the new
-// step's (h, c) into new_state, returns a borrowed pointer into
-// new_state.h.back(). Feeds prev state + embedding into the resident
-// per-call graph, computes, reads new state back into the host LstmState.
-// Caller guarantees g.ready and that new_state is sized to (L, H). Returns
-// nullptr if the graph compute fails.
-const float * predictor_step_ggml(const HostPredictor & predictor,
-                                  PredGraph &           g,
-                                  int                   last_token,
-                                  const LstmState &     prev_state,
-                                  LstmState &           new_state,
-                                  std::vector<float> &  scratch_x) {
+// step's state into new_state, returns a borrowed pointer to its output
+// (new_state.output()). Feeds prev state + embedding into the resident
+// per-call graph, computes, reads new state back into the host
+// PredictorState. Caller guarantees g.ready and that new_state was reset
+// for this predictor. Returns nullptr if the graph compute fails.
+const float * predictor_step_ggml(const HostPredictor &  predictor,
+                                  PredGraph &            g,
+                                  int                    last_token,
+                                  const PredictorState & prev_state,
+                                  PredictorState &       new_state,
+                                  std::vector<float> &   scratch_x) {
     const int H = predictor.pred_hidden;
     if (static_cast<int>(scratch_x.size()) < H) {
         scratch_x.resize(static_cast<size_t>(H));
@@ -823,6 +1082,21 @@ const float * predictor_step_ggml(const HostPredictor & predictor,
 
     const size_t hb = static_cast<size_t>(H) * sizeof(float);
     ggml_backend_tensor_set(g.x, scratch_x.data(), 0, hb);
+
+    if (predictor.type == HostPredictorType::Kda) {
+        ggml_backend_tensor_set(g.kda_state_in, prev_state.kda.data(), 0, prev_state.kda.size() * sizeof(float));
+        if (const ggml_status gs = ggml_backend_graph_compute(g.backend, g.graph); gs != GGML_STATUS_SUCCESS) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: predictor compute failed (%d)",
+                    static_cast<int>(gs));
+            return nullptr;
+        }
+        for (const auto & [tensor, offset] : g.kda_state_out) {
+            ggml_backend_tensor_get(tensor, new_state.kda.data() + offset, 0, ggml_nbytes(tensor));
+        }
+        ggml_backend_tensor_get(g.kda_out, new_state.kda_output.data(), 0, hb);
+        return new_state.kda_output.data();
+    }
+
     for (int l = 0; l < g.L; ++l) {
         ggml_backend_tensor_set(g.ph[l], prev_state.h[static_cast<size_t>(l)].data(), 0, hb);
         ggml_backend_tensor_set(g.pc[l], prev_state.c[static_cast<size_t>(l)].data(), 0, hb);
@@ -1088,10 +1362,10 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights &      w,
     // predictor writes the new step's outputs. On a non-blank
     // emission we swap; on a blank emission we just discard the
     // contents of `next_state` (overwritten on the next iteration).
-    LstmState state;
-    LstmState next_state;
-    state.reset(n_layers, H);
-    next_state.reset(n_layers, H);
+    PredictorState state;
+    PredictorState next_state;
+    state.reset(w.predictor);
+    next_state.reset(w.predictor);
 
     // Precompute encoder projections for all T_enc frames (decode-state
     // independent; one sgemm before the loop). See precompute_enc_proj_ggml.
@@ -1146,7 +1420,7 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights &      w,
             }
             predictor_dirty = false;
         } else {
-            decoder_out = next_state.h.back().data();
+            decoder_out = next_state.output();
         }
         const int64_t t1 = ggml_time_us();
 
@@ -1320,10 +1594,10 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights &      w,
         return TRANSCRIBE_ERR_BACKEND;
     }
 
-    LstmState state;
-    LstmState next_state;
-    state.reset(n_layers, H);
-    next_state.reset(n_layers, H);
+    PredictorState state;
+    PredictorState next_state;
+    state.reset(w.predictor);
+    next_state.reset(w.predictor);
 
     // Precompute encoder projections for all T_enc frames (same as TDT).
     const int          joint_h = w.joint.joint_h;
@@ -1367,7 +1641,7 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights &      w,
             }
             predictor_dirty = false;
         } else {
-            decoder_out = next_state.h.back().data();
+            decoder_out = next_state.output();
         }
         const int64_t t1 = ggml_time_us();
 
@@ -1457,7 +1731,7 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
                                                const float *              enc_out,
                                                int                        T_enc_new,
                                                int                        d_enc,
-                                               LstmState &                state_io,
+                                               PredictorState &           state_io,
                                                int &                      last_token_io,
                                                int                        frame_offset,
                                                int                        n_threads,
@@ -1473,6 +1747,11 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
                 "parakeet decoder (rnnt-stream): streaming decode "
                 "requires an RNN-T head; this model's head is not "
                 "RNN-T");
+        return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
+    }
+    if (w.predictor.type != HostPredictorType::Lstm) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                "parakeet decoder (rnnt-stream): streaming decode requires an LSTM predictor");
         return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
     }
     if (d_enc != w.joint.d_enc) {
@@ -1503,12 +1782,12 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
 
     // Validate state_io shape; reset if degenerate.
     if (static_cast<int>(state_io.h.size()) != n_layers || static_cast<int>(state_io.c.size()) != n_layers) {
-        state_io.reset(n_layers, H);
+        state_io.reset(w.predictor);
         last_token_io = -1;
     }
     for (int l = 0; l < n_layers; ++l) {
         if (static_cast<int>(state_io.h[l].size()) != H || static_cast<int>(state_io.c[l].size()) != H) {
-            state_io.reset(n_layers, H);
+            state_io.reset(w.predictor);
             last_token_io = -1;
             break;
         }
@@ -1525,9 +1804,9 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
     // Working state. On return, `state` (committed after the last
     // non-blank emission, or unchanged for an all-blank chunk) and
     // last_token are copied back into state_io / last_token_io.
-    LstmState state = state_io;
-    LstmState next_state;
-    next_state.reset(n_layers, H);
+    PredictorState state = state_io;
+    PredictorState next_state;
+    next_state.reset(w.predictor);
 
     std::vector<float> scratch_x;
     std::vector<float> scratch_probs;
@@ -1553,7 +1832,7 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
             }
             predictor_dirty = false;
         } else {
-            decoder_out = next_state.h.back().data();
+            decoder_out = next_state.output();
         }
 
         const float * enc_proj = enc_proj_all.data() + static_cast<size_t>(step) * static_cast<size_t>(joint_h);
